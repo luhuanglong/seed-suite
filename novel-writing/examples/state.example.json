@@ -1,0 +1,41 @@
+{
+  "chapter_id": "C001",
+  "version": "v1",
+  "status": "draft",
+  "confirmed_by_author": false,
+  "world_facts": [],
+  "characters": [
+    {
+      "name": "主角",
+      "alive": true
+    }
+  ],
+  "active_conflicts": [],
+  "revealed_secrets": [],
+  "open_threads": [
+    "T001"
+  ],
+  "threads": [
+    {
+      "id": "T001",
+      "name": "未寄出的信",
+      "first_seen": "C001",
+      "status": "open",
+      "payoff_planned": "C012",
+      "payoff_chapter": "",
+      "related_characters": [
+        "主角"
+      ],
+      "notes": ""
+    }
+  ],
+  "forbidden_changes": [],
+  "author_decisions_needed": [],
+  "actions": [],
+  "quality_metrics": {
+    "setting_conflicts": 0,
+    "motivation_breaks": 0,
+    "situation_changed": true,
+    "new_question": true
+  }
+}
