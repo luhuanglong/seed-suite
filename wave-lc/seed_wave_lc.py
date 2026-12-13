@@ -11,9 +11,12 @@ SEED-WAVE-LC v0.1 (P0 Reference Implementation)
    - 透過暫存檔 + fsync + 原子更名（os.replace）確保寫入中斷不殘留未提交檔案。
    - 讀取時強制校驗魔數、保留欄位、邊界溢位、資源上限、尾端全檔 SHA-256 與單塊原始 SHA-256。
 4. 支援 CLI 指令：pack, unpack, verify, read (局部讀取), inspect, selftest (含破壞性 Fuzzing 測試)。
+5. 支援自我解壓縮種子（pack --sfx）：解壓程式碼與 .swlc 容器資料合一為單一 .py，
+   對方只要有 Python 3，執行 `python3 檔案.py` 即可還原，另支援 verify / read / inspect。
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -670,6 +673,159 @@ def unpack_file(input_swlc: str, output_path: str) -> Dict:
 
 
 # =====================================================================
+# 04b. 自我解壓縮種子 (SFX)：程式碼 + 容器資料合一的單一 .py
+# =====================================================================
+# pack --sfx 會把下方標記之間的 payload 換成 base85 編碼的 .swlc 容器。
+# 產出的檔案本身就是完整的 seed_wave_lc.py：零依賴、隨處可跑、自帶驗證。
+# __SFX_PAYLOAD_BEGIN__
+_SFX_PAYLOAD_B85 = None
+# __SFX_PAYLOAD_END__
+
+
+def pack_sfx(input_path: str, output_path: str, chunk_size: int = DEFAULT_CHUNK_SIZE) -> Dict:
+    """打包為自我解壓縮 .py：本程式原始碼 + base85 容器資料。
+
+    還原端不需要另外安裝任何工具：`python3 <output.py>` 直接還原原檔，
+    `python3 <output.py> verify|read <offset> <length>|inspect` 亦可。
+    """
+    abs_in = os.path.abspath(input_path)
+    abs_out = os.path.abspath(output_path)
+    if abs_in == abs_out:
+        raise SWLCError("輸入與輸出不可為同一檔案")
+    if os.path.exists(abs_out) and os.path.samefile(abs_in, abs_out):
+        raise SWLCError("輸入與輸出不可為同一檔案或硬連結別名")
+
+    with open(os.path.abspath(__file__), "r", encoding="utf-8") as fsrc:
+        source = fsrc.read()
+    begin_marker = "# __SFX_PAYLOAD_BEGIN__"
+    end_marker = "# __SFX_PAYLOAD_END__"
+    if begin_marker not in source or end_marker not in source:
+        raise SWLCError("找不到 SFX payload 標記，無法產生自我解壓縮檔")
+    head, rest = source.split(begin_marker, 1)
+    _, tail = rest.split(end_marker, 1)
+
+    out_dir = os.path.dirname(abs_out)
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_swlc = tempfile.mkstemp(prefix=".swlc_sfx_", dir=out_dir)
+    os.close(fd)
+    try:
+        pack_res = pack_file(input_path, tmp_swlc, chunk_size=chunk_size)
+        with open(tmp_swlc, "rb") as fcont:
+            container = fcont.read()
+    finally:
+        if os.path.exists(tmp_swlc):
+            os.remove(tmp_swlc)
+
+    encoded = base64.b85encode(container).decode("ascii")
+    chunks = [encoded[i:i + 100] for i in range(0, len(encoded), 100)] or [""]
+    payload_block = "_SFX_PAYLOAD_B85 = (\n" + "".join(
+        f'    "{chunk}"\n' for chunk in chunks
+    ) + ")"
+    sfx_source = head + begin_marker + "\n" + payload_block + "\n" + end_marker + tail
+
+    fd, tmp_out = tempfile.mkstemp(prefix=".swlc_sfx_out_", dir=out_dir)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fout:
+            fout.write(sfx_source)
+            fout.flush()
+            os.fsync(fout.fileno())
+        try:
+            os.chmod(tmp_out, 0o755)
+        except OSError:
+            pass
+        os.replace(tmp_out, abs_out)
+        fsync_dir(out_dir)
+    except Exception:
+        if os.path.exists(tmp_out):
+            try:
+                os.remove(tmp_out)
+            except OSError:
+                pass
+        raise
+
+    return {
+        "sfx": True,
+        "original_size": pack_res["original_size"],
+        "container_size": len(container),
+        "stored_size": os.path.getsize(abs_out),
+        "block_count": pack_res["block_count"],
+        "original_sha256": pack_res["original_sha256"],
+        "output_path": abs_out,
+        "usage": "python3 <this file> [verify|inspect|read <offset> <length> [-o out]|unpack [output]]",
+    }
+
+
+def _sfx_container_to_tempfile() -> str:
+    """把內嵌容器寫到暫存檔，回傳路徑（呼叫端負責刪除）。"""
+    if not _SFX_PAYLOAD_B85:
+        raise SWLCError("此檔案未內嵌 SFX 容器資料")
+    try:
+        container = base64.b85decode(_SFX_PAYLOAD_B85.encode("ascii"))
+    except Exception as e:
+        raise SWLCError(f"SFX 內嵌資料解碼失敗（檔案損毀）: {e}") from e
+    fd, tmp_path = tempfile.mkstemp(prefix=".swlc_sfx_run_", suffix=".swlc")
+    with os.fdopen(fd, "wb") as fout:
+        fout.write(container)
+    return tmp_path
+
+
+def _sfx_main(argv: List[str]) -> None:
+    """自我解壓縮檔的入口：無參數還原，支援 verify / inspect / read / unpack。"""
+    tmp_path = _sfx_container_to_tempfile()
+    try:
+        if not argv or argv[0] == "unpack":
+            reader = SWLCReader(tmp_path)
+            default_name = reader.manifest.get("original_filename") or "restored.bin"
+            # 只取檔名本身，避免 manifest 內含路徑穿越
+            default_name = os.path.basename(default_name) or "restored.bin"
+            output = argv[1] if len(argv) > 1 else default_name
+            res = unpack_file(tmp_path, output)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif argv[0] == "verify":
+            res = verify_container(tmp_path, verify_all_blocks=True)
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif argv[0] == "inspect":
+            reader = SWLCReader(tmp_path)
+            res = {
+                "status": "OK",
+                "container_size": reader.file_size,
+                "manifest": reader.manifest,
+                "block_count": reader.block_count,
+            }
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif argv[0] == "read":
+            if len(argv) < 3:
+                raise SWLCError("用法: python3 <this file> read <offset> <length> [-o output]")
+            offset, length = int(argv[1]), int(argv[2])
+            output = None
+            if "-o" in argv:
+                output = argv[argv.index("-o") + 1]
+            elif "--output" in argv:
+                output = argv[argv.index("--output") + 1]
+            reader = SWLCReader(tmp_path)
+            data, verified_blocks = reader.read_range(offset, length)
+            if output:
+                with open(output, "wb") as fout:
+                    fout.write(data)
+                print(f"[局部校驗完成] 已寫入 {len(data)} B 至 {output} (已驗證區塊: {verified_blocks})")
+            else:
+                sys.stdout.buffer.write(data)
+                sys.stderr.write(f"\n[局部校驗完成] 讀取 {len(data)} B (已驗證區塊: {verified_blocks})\n")
+        elif argv[0] in ("-h", "--help", "help"):
+            print("SEED-WAVE-LC 自我解壓縮種子（零依賴，Python 3 標準庫）")
+            print("  python3 <this file>                      還原原始檔案到目前目錄")
+            print("  python3 <this file> unpack [output]      還原到指定路徑")
+            print("  python3 <this file> verify               完整驗證容器與全檔 SHA-256")
+            print("  python3 <this file> inspect              檢視 manifest")
+            print("  python3 <this file> read <off> <len>     局部讀取（可加 -o output）")
+        else:
+            raise SWLCError(f"未知 SFX 指令: {argv[0]}（可用: unpack, verify, inspect, read, help）")
+    finally:
+        if os.path.exists(tmp_path):
+            os.remove(tmp_path)
+
+
+# =====================================================================
 # 05. P0 驗收測試與破壞性 Fuzzing 套件 (Self-Test)
 # =====================================================================
 def run_selftest() -> None:
@@ -866,6 +1022,41 @@ def run_selftest() -> None:
         finally:
             globals()["_capture_file_identity"] = orig_capture
 
+        # 測試 6：自我解壓縮種子 (pack --sfx) — 單一 .py 直接還原 + verify/read
+        import subprocess
+
+        sfx_src = os.path.join(workdir, "sfx_seed.txt")
+        sfx_data = ("自我解壓縮種子：零依賴、隨處可跑、自帶驗證。\n" * 500).encode("utf-8")
+        with open(sfx_src, "wb") as f:
+            f.write(sfx_data)
+        sfx_path = os.path.join(workdir, "sfx_seed.py")
+        pack_sfx(sfx_src, sfx_path)
+
+        restore_dir = os.path.join(workdir, "sfx_restore")
+        os.makedirs(restore_dir)
+        run = subprocess.run(
+            [sys.executable, sfx_path], cwd=restore_dir,
+            capture_output=True, text=True, timeout=120,
+        )
+        assert run.returncode == 0, f"[失敗] SFX 還原執行失敗: {run.stderr}"
+        with open(os.path.join(restore_dir, "sfx_seed.txt"), "rb") as f:
+            assert f.read() == sfx_data, "[失敗] SFX 還原逐位元組不一致！"
+
+        run_verify = subprocess.run(
+            [sys.executable, sfx_path, "verify"], cwd=restore_dir,
+            capture_output=True, text=True, timeout=120,
+        )
+        assert run_verify.returncode == 0 and '"status": "OK"' in run_verify.stdout, \
+            f"[失敗] SFX verify 失敗: {run_verify.stderr}"
+
+        run_read = subprocess.run(
+            [sys.executable, sfx_path, "read", "0", "30"], cwd=restore_dir,
+            capture_output=True, timeout=120,
+        )
+        assert run_read.returncode == 0 and run_read.stdout == sfx_data[:30], \
+            "[失敗] SFX read 局部讀取不一致！"
+        print("[PASS] 自我解壓縮種子測試       | 單一 .py 還原/verify/read 全過，逐位元組一致")
+
     print("=== 所有 P0-RC2 驗收門檻與安全契約測試全數通過！ ===")
 
 
@@ -873,6 +1064,18 @@ def run_selftest() -> None:
 # 06. 命令列介面 (CLI)
 # =====================================================================
 def main() -> None:
+    # 自我解壓縮檔：內嵌容器時，無參數或 SFX 指令直接走 _sfx_main。
+    # pack / selftest 等原有指令仍可用（此檔同時是完整工具）。
+    if _SFX_PAYLOAD_B85:
+        argv = sys.argv[1:]
+        if not argv or argv[0] in ("unpack", "verify", "inspect", "read", "-h", "--help", "help"):
+            try:
+                _sfx_main(argv)
+            except (SWLCError, FileNotFoundError, OSError, ValueError, IndexError) as e:
+                print(f"[錯誤 / 拒絕執行] {e}", file=sys.stderr)
+                sys.exit(1)
+            return
+
     parser = argparse.ArgumentParser(
         description="SEED-WAVE-LC v0.1 (P0-RC2) 波動式無損資料壓縮與種子儲存工具"
     )
@@ -881,7 +1084,12 @@ def main() -> None:
     # pack
     p_pack = subparsers.add_parser("pack", help="將檔案無損封裝為 .swlc 容器")
     p_pack.add_argument("input", help="輸入原始檔案路徑")
-    p_pack.add_argument("output", help="輸出 .swlc 檔案路徑")
+    p_pack.add_argument("output", help="輸出 .swlc 檔案路徑（--sfx 時為 .py 自我解壓縮檔）")
+    p_pack.add_argument(
+        "--sfx",
+        action="store_true",
+        help="產生自我解壓縮種子：單一 .py 合一解壓程式碼與容器資料，python3 檔案.py 直接還原",
+    )
 
     # unpack
     p_unpack = subparsers.add_parser("unpack", help="解碼並還原 .swlc 容器為原始檔案")
@@ -920,7 +1128,10 @@ def main() -> None:
 
     try:
         if args.command == "pack":
-            res = pack_file(args.input, args.output)
+            if args.sfx:
+                res = pack_sfx(args.input, args.output)
+            else:
+                res = pack_file(args.input, args.output)
             print(json.dumps(res, ensure_ascii=False, indent=2))
 
         elif args.command == "unpack":

@@ -15,7 +15,7 @@
 
 | 模組 | 說明 | 狀態 |
 |---|---|---|
-| [`wave-lc/`](wave-lc/) | SEED-WAVE-LC：波動式無損壓縮與種子儲存容器（`.swlc`）。零依賴單檔 Python，全檔＋單塊 SHA-256、fail-closed 損毀攔截、局部區段讀取、原子寫入。 | v0.1 P0-RC2，selftest 與真實檔案基準通過 |
+| [`wave-lc/`](wave-lc/) | SEED-WAVE-LC：波動式無損壓縮與種子儲存容器（`.swlc`）。零依賴、隨處可跑、自帶驗證（全檔＋單塊 SHA-256、fail-closed 損毀攔截）、局部區段讀取、原子寫入；`pack --sfx` 產出自我解壓縮種子，單一 `.py` 合一解壓程式碼與容器資料，`python3 檔案.py` 直接還原。 | v0.1 P0-RC2，selftest（含 SFX）與真實檔案基準通過 |
 | [`novel-writing/`](novel-writing/) | SEED 小說協作與一致性驗證技能。七種任務模式、檢查點 0–5、draft／canon／branch 分離、伏筆與時間線檢查、跨作品互連分級。 | v2.2.0，15 項測試通過 |
 
 規劃中（尚未開源）：跨 AI 連續性遷移（種子包＋衝突表＋驗證報告）、SEED-EDU 自我演化知識教育系統，以及其餘 S.E.E.D. 模組（Seed-84、SEED-N1、SEED-QSTRING、SEED-CART、SEED-BANK、SEED-AR Legacy Bridge）。
@@ -28,6 +28,9 @@ python3 wave-lc/seed_wave_lc.py selftest
 python3 wave-lc/seed_wave_lc.py pack <input> <output.swlc>
 python3 wave-lc/seed_wave_lc.py verify <output.swlc>
 python3 wave-lc/seed_wave_lc.py unpack <output.swlc> <restored>
+# 自我解壓縮種子：單一 .py 帶著走，對方 python3 檔案.py 直接還原
+python3 wave-lc/seed_wave_lc.py pack --sfx <input> <output.py>
+python3 <output.py>          # 還原；另支援 verify / inspect / read
 ```
 
 小說協作技能見 [`novel-writing/SKILL.md`](novel-writing/SKILL.md)；驗證腳本零依賴：
